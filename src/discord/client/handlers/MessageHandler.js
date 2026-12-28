@@ -11,8 +11,8 @@
  * - Channel validation and caching
  * - Event emission for processed messages
  * 
- * Messages from Discord are cleaned (mentions, emojis, formatting) and truncated
- * to fit Minecraft's chat length limits before being sent to the bridge.
+ * Messages from Discord are cleaned (mentions, emojis, formatting) before
+ * being sent to the bridge, which splits those too long for one chat line.
  * 
  * @author Fabien83560
  * @version 1.0.0
@@ -512,7 +512,8 @@ class MessageHandler extends EventEmitter {
      * Clean message content for Minecraft compatibility
      * 
      * Removes Discord-specific formatting, converts mentions to Discord display names,
-     * handles emojis, and truncates to Minecraft's character limit (200 chars).
+     * and handles emojis. Length is not limited here: BridgeCoordinator splits long
+     * messages, since only it knows the length of the line header.
      * 
      * @async
      * @private
@@ -592,12 +593,6 @@ class MessageHandler extends EventEmitter {
 
         // Remove excessive whitespace and trim
         cleaned = cleaned.replace(/\s+/g, ' ').trim();
-
-        // Limit length for Minecraft chat
-        const maxLength = 200;
-        if (cleaned.length > maxLength) {
-            cleaned = cleaned.substring(0, maxLength - 3) + '...';
-        }
 
         return cleaned;
     }

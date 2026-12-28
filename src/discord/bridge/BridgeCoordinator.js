@@ -45,6 +45,7 @@ const CommandResponseListener = require("../client/handlers/CommandResponseListe
 const kickReasonStore = require("../../shared/KickReasonStore.js");
 const staffDirectory = require("../../shared/StaffDirectory.js");
 const metrics = require("../../shared/BridgeMetrics.js");
+const { splitForMinecraft } = require("../../shared/splitForMinecraft.js");
 const resolveLogTarget = require("../utils/resolveLogTarget.js");
 const { getAudit, reportError } = require("../../shared/audit");
 
@@ -572,14 +573,14 @@ class BridgeCoordinator {
             }
 
             // Format message for Minecraft
-            const formattedMessage = this.formatDiscordMessageForMinecraft(messageData, chatType);
+            const lines = this.formatDiscordMessageForMinecraft(messageData, chatType);
             
             logger.discord(`[DC→MC] Processing ${chatType} message from Discord: ${messageData.author.displayName} -> "${messageData.content}"`);
 
             // Send message to all connected guilds with error tracking
             const deliveryPromises = connectedGuilds.map(async (guildInfo) => {
                 try {
-                    await this.sendMessageToMinecraft(guildInfo.guildId, formattedMessage, chatType);
+                    await this.sendLinesToMinecraft(guildInfo.guildId, lines, chatType);
                     logger.bridge(`[DC→MC] ✅ ${chatType} message sent to ${guildInfo.guildName}`);
                     return { success: true, guildInfo };
                 } catch (error) {
@@ -786,6 +787,9 @@ class BridgeCoordinator {
      * Reply:  `D > Username répond à Target: message content`
      * Staff:  `D > [STAFF] Username: message content`
      *
+     * A message too long for one chat line is split in two (see splitForMinecraft).
+     * The second line repeats the author, not the reply target.
+     *
      * @param {object} messageData - Discord message data
      * @param {object} messageData.author - Message author
      * @param {string} messageData.author.displayName - Display name
@@ -794,14 +798,14 @@ class BridgeCoordinator {
      * @param {object} [messageData.replyTo] - Reply target, absent when not a reply
      * @param {string} messageData.replyTo.username - Name of the author being replied to
      * @param {string} chatType - Target chat type (currently not used in formatting)
-     * @returns {string} Formatted message for Minecraft
+     * @returns {string[]} One or two formatted lines for Minecraft
      * 
      * @example
-     * const formatted = formatDiscordMessageForMinecraft({
+     * const lines = formatDiscordMessageForMinecraft({
      *   author: { displayName: "User123" },
      *   content: "Hello world!"
      * }, 'guild');
-     * // Returns: "D > User123: Hello world!"
+     * // Returns: ["D > User123: Hello world!"]
      */
     formatDiscordMessageForMinecraft(messageData, chatType) {
         const username = messageData.author.minecraftUsername || messageData.author.displayName || messageData.author.username;
@@ -815,7 +819,24 @@ class BridgeCoordinator {
         const replyTo = messageData.replyTo ? ` répond à ${messageData.replyTo.username}` : '';
 
         // Format: D > Username: message content
-        return `${prefix} ${staffTag}${username}${replyTo}: ${content}`;
+        const author = `${prefix} ${staffTag}${username}`;
+        return splitForMinecraft(`${author}${replyTo}:`, `${author}:`, content);
+    }
+
+    /**
+     * Send the lines of one Discord message to a guild, in order
+     *
+     * All lines are queued before awaiting any of them, so no other bridged message
+     * can slip in between. ChatQueue keeps the order and spaces the writes.
+     *
+     * @async
+     * @param {string} guildId - Guild ID to send to
+     * @param {string[]} lines - Formatted lines
+     * @param {string} chatType - Chat type ('guild' or 'officer')
+     * @throws {Error} If any line could not be delivered
+     */
+    async sendLinesToMinecraft(guildId, lines, chatType) {
+        await Promise.all(lines.map(line => this.sendMessageToMinecraft(guildId, line, chatType)));
     }
 
     /**
