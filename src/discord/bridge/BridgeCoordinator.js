@@ -49,6 +49,14 @@ const { splitForMinecraft } = require("../../shared/splitForMinecraft.js");
 const resolveLogTarget = require("../utils/resolveLogTarget.js");
 const { getAudit, reportError } = require("../../shared/audit");
 
+// Nombre de lignes en jeu pour un message Discord trop long. Seul le staff peut en
+// envoyer plusieurs, pour éviter les abus ; pour les autres, la fin est coupée.
+const MEMBER_MAX_LINES = 1;
+const STAFF_MAX_LINES = Infinity;
+
+// Durée d'affichage de l'avertissement « message incomplet » sur Discord
+const NOTICE_LIFETIME_MS = 20000;
+
 // Journal d'audit : champ de l'événement de guilde qui porte son auteur, quand
 // Hypixel le donne (expulseur, inviteur, auteur du message du jour…).
 const EVENT_ACTOR_FIELD = {
@@ -573,7 +581,7 @@ class BridgeCoordinator {
             }
 
             // Format message for Minecraft
-            const lines = this.formatDiscordMessageForMinecraft(messageData, chatType);
+            const { lines, truncated } = this.formatDiscordMessageForMinecraft(messageData, chatType);
             
             logger.discord(`[DC→MC] Processing ${chatType} message from Discord: ${messageData.author.displayName} -> "${messageData.content}"`);
 
@@ -618,10 +626,21 @@ class BridgeCoordinator {
             if (errorCount > 0) {
                 // Some deliveries failed
                 await this.handleBridgeError(messageData, firstError, successCount, connectedGuilds.length);
+
+                // Plusieurs lignes : la réaction seule ne dit pas qu'une partie a pu passer
+                if (lines.length > 1) {
+                    await this.notifyIncomplete(messageData,
+                        "⚠️ Ton message n'a pas été envoyé en entier dans toutes les guildes : il peut manquer une partie en jeu.");
+                }
             } else {
                 // All deliveries confirmed written to the server, not merely requested
                 metrics.sent('discord_to_mc', 'all_guilds');
                 logger.discord(`[DC→MC] ✅ Discord message bridged successfully to all ${connectedGuilds.length} Minecraft guilds`);
+            }
+
+            if (truncated && successCount > 0) {
+                await this.notifyIncomplete(messageData,
+                    "⚠️ Ton message est trop long pour le chat en jeu : seul le début a été envoyé. Envoie la suite dans un autre message.");
             }
 
         } catch (error) {
@@ -787,8 +806,9 @@ class BridgeCoordinator {
      * Reply:  `D > Username répond à Target: message content`
      * Staff:  `D > [STAFF] Username: message content`
      *
-     * A message too long for one chat line is split in two (see splitForMinecraft).
-     * The second line repeats the author, not the reply target.
+     * A staff message too long for one chat line is split into as many lines as needed
+     * (see splitForMinecraft). Following lines repeat the author, not the reply target.
+     * For everyone else the end is cut, and `truncated` is true.
      *
      * @param {object} messageData - Discord message data
      * @param {object} messageData.author - Message author
@@ -798,14 +818,14 @@ class BridgeCoordinator {
      * @param {object} [messageData.replyTo] - Reply target, absent when not a reply
      * @param {string} messageData.replyTo.username - Name of the author being replied to
      * @param {string} chatType - Target chat type (currently not used in formatting)
-     * @returns {string[]} One or two formatted lines for Minecraft
+     * @returns {{lines: string[], truncated: boolean}} Formatted lines, in order
      * 
      * @example
-     * const lines = formatDiscordMessageForMinecraft({
+     * const { lines } = formatDiscordMessageForMinecraft({
      *   author: { displayName: "User123" },
      *   content: "Hello world!"
      * }, 'guild');
-     * // Returns: ["D > User123: Hello world!"]
+     * // lines: ["D > User123: Hello world!"]
      */
     formatDiscordMessageForMinecraft(messageData, chatType) {
         const username = messageData.author.minecraftUsername || messageData.author.displayName || messageData.author.username;
@@ -820,7 +840,34 @@ class BridgeCoordinator {
 
         // Format: D > Username: message content
         const author = `${prefix} ${staffTag}${username}`;
-        return splitForMinecraft(`${author}${replyTo}:`, `${author}:`, content);
+        return splitForMinecraft(`${author}${replyTo}:`, `${author}:`, content, {
+            maxLines: messageData.author.staff ? STAFF_MAX_LINES : MEMBER_MAX_LINES
+        });
+    }
+
+    /**
+     * Tell a Discord author that part of their message did not reach the game
+     *
+     * Replies to the message (which pings its author) and removes the reply after a
+     * while. Never throws: a failed notice must not look like a failed delivery.
+     *
+     * @async
+     * @param {object} messageData - Discord message data being bridged
+     * @param {string} text - Notice to display
+     */
+    async notifyIncomplete(messageData, text) {
+        try {
+            const notice = await messageData.messageRef?.reply({
+                content: text,
+                allowedMentions: { parse: [], repliedUser: true }
+            });
+
+            if (notice) {
+                setTimeout(() => notice.delete().catch(() => {}), NOTICE_LIFETIME_MS).unref();
+            }
+        } catch (error) {
+            logger.debug(`Could not notify the author of an incomplete message: ${error.message}`);
+        }
     }
 
     /**

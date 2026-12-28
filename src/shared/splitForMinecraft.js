@@ -2,11 +2,11 @@
  * Découpage d'un message Discord trop long pour le chat Minecraft
  *
  * Une ligne de chat est limitée à 256 caractères, commande (`/gc `, `/oc `)
- * comprise. Au-delà, le message est envoyé en deux lignes qui portent chacune
- * leur en-tête (« D > Pseudo: »). Jamais plus de deux : la fin d'un message
- * encore plus long est remplacée par « ... » pour ne pas inonder la guilde.
+ * comprise. Au-delà, le message est envoyé en autant de lignes que nécessaire,
+ * chacune avec son en-tête (« D > Pseudo: »), dans la limite de `maxLines` : si
+ * elle est atteinte, la dernière ligne finit par « ... » et `truncated` vaut true.
  *
- * L'espacement entre les deux lignes est assuré par ChatQueue (minIntervalMs).
+ * L'espacement entre les lignes est assuré par ChatQueue (minIntervalMs).
  *
  * @author Fabien83560
  * @version 1.0.0
@@ -56,35 +56,43 @@ function cutAtWord(text, max, nextMax) {
 }
 
 /**
- * Répartir un message sur une ou deux lignes de chat Minecraft.
+ * Répartir un message sur une ou plusieurs lignes de chat Minecraft.
  *
  * @param {string} head - En-tête de la première ligne (« D > Pseudo répond à X: »)
- * @param {string} nextHead - En-tête de la seconde ligne (« D > Pseudo: »)
+ * @param {string} nextHead - En-tête des lignes suivantes (« D > Pseudo: »)
  * @param {string} content - Texte du message
- * @param {number} [maxLength] - Longueur maximale d'une ligne, en-tête compris
- * @returns {string[]} Une ou deux lignes prêtes à envoyer
+ * @param {object} [options]
+ * @param {number} [options.maxLines=Infinity] - Nombre maximal de lignes
+ * @param {number} [options.maxLength] - Longueur maximale d'une ligne, en-tête compris
+ * @returns {{lines: string[], truncated: boolean}} Lignes prêtes à envoyer, dans
+ *          l'ordre (au moins une), et si la fin du message a été retirée
  */
-function splitForMinecraft(head, nextHead, content, maxLength = MAX_LINE_LENGTH) {
+function splitForMinecraft(head, nextHead, content, { maxLines = Infinity, maxLength = MAX_LINE_LENGTH } = {}) {
     // Même nettoyage que ChatQueue, fait avant de mesurer les longueurs
     head = sanitizeForMinecraft(head);
     nextHead = sanitizeForMinecraft(nextHead);
-    const text = sanitizeForMinecraft(content).trim();
+    let rest = sanitizeForMinecraft(content).trim();
 
-    const firstRoom = maxLength - head.length - 1;
     const nextRoom = maxLength - nextHead.length - 1;
+    const lines = [];
+    let lineHead = head;
+    let room = maxLength - head.length - 1;
 
-    if (text.length <= firstRoom) {
-        return [`${head} ${text}`];
+    while (rest.length > room) {
+        if (lines.length + 1 >= maxLines) {
+            lines.push(`${lineHead} ${cutAtWord(rest, room - ELLIPSIS.length, 0).trimEnd()}${ELLIPSIS}`);
+            return { lines, truncated: true };
+        }
+
+        const part = cutAtWord(rest, room, nextRoom);
+        lines.push(`${lineHead} ${part.trimEnd()}`);
+        rest = rest.substring(part.length).trimStart();
+        lineHead = nextHead;
+        room = nextRoom;
     }
 
-    const first = cutAtWord(text, firstRoom, nextRoom);
-    let rest = text.substring(first.length).trim();
-
-    if (rest.length > nextRoom) {
-        rest = cutAtWord(rest, nextRoom - ELLIPSIS.length, 0) + ELLIPSIS;
-    }
-
-    return [`${head} ${first.trimEnd()}`, `${nextHead} ${rest}`];
+    lines.push(`${lineHead} ${rest}`);
+    return { lines, truncated: false };
 }
 
 module.exports = { splitForMinecraft, MAX_LINE_LENGTH };
